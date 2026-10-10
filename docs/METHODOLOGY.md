@@ -1,49 +1,34 @@
 # How the research was carried out
 
 ## 1. Problem
-Signature and supervised IDS models only recognise attacks seen in training. Zero-day attacks are, by definition, unseen. This study asks which *lightweight, CPU-only* detectors best flag unseen attack categories, and whether the answer holds across datasets.
+Supervised IDS models only recognise attacks seen in training; zero-day attacks are unseen by definition. The study asks which lightweight, CPU-only detectors best flag unseen attack categories, how much they cost to run, and whether the answer holds on a second dataset.
 
-## 2. Protocol: leave-attack-category-out
-For every attack category C in a dataset:
-1. Withhold all samples of C from training (C plays the zero-day attack).
-2. Split benign traffic and the remaining (known) attack categories 70/30 into train/test (`random_state=42`).
-3. Train each detector on the training portion only (benign, plus known attacks where the method uses labels).
-4. Score a test set made of held-out benign, held-out known attacks and all of C.
-5. Record metrics and deployment cost, then repeat for the next category.
+## 2. Protocol: leave-attack-category-out, five seeds
+For every attack category C and every seed s in {0,...,4}:
+1. Withhold all of C from training (C plays the zero-day attack).
+2. Split benign traffic and the remaining (known) attack data 70/30 into train/test with `random_state=s`.
+3. Cap each test group (benign, known, unknown) at 50,000 randomly chosen rows to bound scoring time.
+4. Fit each detector on the training portion only (benign, plus known attacks for prototype methods) with random state s.
+5. Score the test set; record metrics and cost.
 
 ## 3. Datasets
-| Dataset | Rows used | Categories (held out one at a time) |
+| Dataset | Rows | Categories held out one at a time |
 |---|---|---|
-| NSL-KDD | 148,517 (Train+ and Test+) | DoS, Probe, R2L, U2R |
-| CICIoT2023 | 744,843 (18% stratified per-partition sample of ~6M) | DDoS, DoS, Recon, Web, BruteForce, Spoofing, Mirai |
+| NSL-KDD (Train+ and Test+ pooled) | 148,517 | DoS, Probe, R2L, U2R |
+| CICIoT2023 (18% random sample per partition, seed 42, streamed in chunks) | 916,246 | DDoS, DoS, Recon, Web, BruteForce, Spoofing, Mirai |
 
-CICIoT2023's 34 fine-grained labels are mapped to 7 categories plus Benign (mapping in `src/data_prep.py`). Features are standardised with `StandardScaler`.
+CICIoT2023's 34 labels map to 7 categories plus Benign (`src/data_prep.py`). Features are standardised. Rows with an unmapped label (2 corrupt rows in our copy) are dropped with a warning.
 
-## 4. Detectors (scikit-learn and NumPy only, no GPU)
-Isolation Forest; One-Class SVM (training subsample capped at 4,000); PCA-Reconstruction (95% variance); MLP-Autoencoder (32-8-32 bottleneck); Prototype-Contrastive (per-class centroids with Ledoit-Wolf shared covariance, score = Mahalanobis distance to nearest prototype).
+## 4. Detectors (scikit-learn/NumPy only)
+Isolation Forest (100 trees); One-Class SVM (RBF, nu=0.05, 4,000-row training cap); PCA-Reconstruction (95% variance); MLP-Autoencoder (32-8-32, early stopping); Prototype-Contrastive (per-class centroids, one Ledoit-Wolf covariance shared over known data, nearest-prototype Mahalanobis score). Diagnostic variants: Prototype-PerClassCov (own covariance per class) and Mahalanobis-BenignOnly (benign centroid and covariance only).
 
 ## 5. Metrics
-- AUROC on known attacks and on the unknown category (each against benign)
-- Unknown Detection Rate (UDR) at a threshold fixed for 5% benign false-positive rate
-- Training time, per-sample inference latency (ms), serialised model size (KB)
+AUROC (known and unknown), AUPR (unknown), UDR (recall on the held-out category) at thresholds giving 1%, 5%, 10% benign FPR, training time, per-sample latency, pickled model size.
 
-## 6. Key findings
-Mean AUROC on the unknown category:
+## 6. What changed relative to the first (single-seed) version
+- Added seeds 0-4 and standard deviations; added AUPR and three FPR levels.
+- The first version attributed the prototype collapse to shared covariance under class imbalance. Two added variants refuted that: per-class covariance did not help, removing attack prototypes did. The paper reports this correction.
+- The CICIoT2023 loader now reproducibly yields 916,246 rows (the earlier draft quoted a different sample size from an earlier loading procedure), so all CICIoT2023 numbers were regenerated.
 
-| Detector | NSL-KDD | CICIoT2023 |
-|---|---|---|
-| Isolation Forest | 0.891 | 0.799 |
-| One-Class SVM | 0.864 | 0.697 |
-| PCA-Reconstruction | 0.933 | 0.796 |
-| MLP-Autoencoder | 0.928 | 0.784 |
-| Prototype-Contrastive | 0.951 | 0.419 |
-
-Rankings do not transfer. Prototype-Contrastive wins on NSL-KDD but is worst on CICIoT2023, where its shared-covariance assumption breaks under extreme class imbalance (e.g. DDoS 542,686 vs BruteForce 203 rows). Isolation Forest and PCA-Reconstruction are robust on both; PCA-Reconstruction is also the cheapest (about 5-22 KB, sub-millisecond inference).
-
-## 7. Engineering notes
-- A shrinkage parameter in Prototype-Contrastive was originally defined but unused; it now uses `sklearn.covariance.LedoitWolf`.
-- CICIoT2023 is sampled by chunked streaming so the full 6M rows never sit in memory.
-- Hardware: laptop-class CPU, about 4 GB RAM; large categories (DDoS) were run one detector at a time.
-
-## 8. Limitations
-Single seed (no variance estimates), one threshold (5% FPR), two datasets, sampled CICIoT2023. See the paper's future-work section.
+## 7. Limitations
+One fixed CICIoT2023 sample; test groups capped at 50,000 rows; two small categories (BruteForce 275, Web 467 rows); category-level holdouts can resemble known categories; hyperparameters not tuned; timings from a 2-core shared environment; the prototype explanation is post hoc.

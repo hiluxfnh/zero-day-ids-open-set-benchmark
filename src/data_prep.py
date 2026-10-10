@@ -200,7 +200,9 @@ def load_ciciot2023_sampled(csv_dir: str, frac_per_file: float = 0.2,
     df["category"] = df["label"].map(CICIOT_LABEL_TO_CATEGORY)
     unmapped = df["category"].isna().sum()
     if unmapped:
-        raise ValueError(f"{unmapped} rows have an unmapped CICIoT2023 label")
+        import warnings
+        warnings.warn(f"dropping {unmapped} row(s) with an unmapped/corrupt CICIoT2023 label")
+        df = df.dropna(subset=["category"]).reset_index(drop=True)
     return df
 
 

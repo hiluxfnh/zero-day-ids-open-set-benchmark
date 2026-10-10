@@ -46,7 +46,8 @@ class BaseDetector:
 class IsolationForestDetector(BaseDetector):
     name = "IsolationForest"
 
-    def __init__(self, n_estimators=100, random_state=42):
+    def __init__(self, n_estimators=100, random_state=42, seed=None):
+        random_state = random_state if seed is None else seed
         self.model = IsolationForest(n_estimators=n_estimators, random_state=random_state, n_jobs=-1)
 
     def fit(self, X_benign, X_known_attacks=None):
@@ -61,13 +62,14 @@ class IsolationForestDetector(BaseDetector):
 class OneClassSVMDetector(BaseDetector):
     name = "OneClassSVM"
 
-    def __init__(self, nu=0.05, kernel="rbf", gamma="scale", max_train=4000):
+    def __init__(self, nu=0.05, kernel="rbf", gamma="scale", max_train=4000, seed=42):
+        self.seed = seed
         self.model = OneClassSVM(nu=nu, kernel=kernel, gamma=gamma)
         self.max_train = max_train  # OC-SVM is O(n^2)-ish; cap training set for laptop feasibility
 
     def fit(self, X_benign, X_known_attacks=None):
         if len(X_benign) > self.max_train:
-            idx = np.random.RandomState(42).choice(len(X_benign), self.max_train, replace=False)
+            idx = np.random.RandomState(self.seed).choice(len(X_benign), self.max_train, replace=False)
             X_benign = X_benign[idx]
         self.model.fit(X_benign)
         return self
@@ -83,8 +85,8 @@ class PCAReconstructionDetector(BaseDetector):
     lightweight baseline."""
     name = "PCA-Reconstruction"
 
-    def __init__(self, n_components=0.95):
-        self.model = PCA(n_components=n_components, random_state=42)
+    def __init__(self, n_components=0.95, seed=42):
+        self.model = PCA(n_components=n_components, random_state=seed)
 
     def fit(self, X_benign, X_known_attacks=None):
         self.model.fit(X_benign)
@@ -103,7 +105,8 @@ class MLPAutoencoderDetector(BaseDetector):
     prior IDS work, sized so it trains in seconds on CPU."""
     name = "MLP-Autoencoder"
 
-    def __init__(self, bottleneck=8, hidden=32, max_iter=200):
+    def __init__(self, bottleneck=8, hidden=32, max_iter=200, seed=42):
+        self.seed = seed
         self.bottleneck = bottleneck
         self.hidden = hidden
         self.model = None
@@ -113,7 +116,7 @@ class MLPAutoencoderDetector(BaseDetector):
         self.model = MLPRegressor(
             hidden_layer_sizes=(self.hidden, self.bottleneck, self.hidden),
             activation="relu", solver="adam", max_iter=self.max_iter,
-            random_state=42, early_stopping=True,
+            random_state=self.seed, early_stopping=True,
         )
         self.model.fit(X_benign, X_benign)
         return self
@@ -137,7 +140,7 @@ class PrototypeContrastiveDetector(BaseDetector):
     """
     name = "Prototype-Contrastive"
 
-    def __init__(self):
+    def __init__(self, seed=42):
         # LedoitWolf: adaptive shrinkage covariance estimator. Plain
         # EmpiricalCovariance is numerically unstable here because several
         # CICIoT2023 features are near-constant binary protocol flags,
@@ -190,10 +193,70 @@ def profile_detector(detector: BaseDetector, X_train, X_test, **fit_kwargs):
     }
 
 
+class PrototypePerClassCovDetector(BaseDetector):
+    """Variant of Prototype-Contrastive that gives every known class its OWN
+    Ledoit-Wolf-shrunk covariance instead of one covariance shared across
+    all known data. Tests the hypothesis that the shared covariance (dominated
+    by the largest class) is what breaks the prototype method under extreme
+    class imbalance. Score = min over classes of the class-conditional
+    Mahalanobis distance."""
+    name = "Prototype-PerClassCov"
+
+    def __init__(self, seed=42, min_class_size=20):
+        self.min_class_size = min_class_size
+        self.classes = {}  # label -> (mean, precision)
+
+    def _add(self, label, Xc):
+        lw = LedoitWolf().fit(Xc)
+        self.classes[label] = (Xc.mean(axis=0), lw.precision_)
+
+    def fit(self, X_benign, X_known_attacks=None, y_known=None):
+        self._add("Benign", X_benign)
+        if X_known_attacks is not None and y_known is not None:
+            for label in np.unique(y_known):
+                Xc = X_known_attacks[y_known == label]
+                if len(Xc) >= self.min_class_size:
+                    self._add(label, Xc)
+        return self
+
+    def score(self, X):
+        out = []
+        for mean, prec in self.classes.values():
+            d = X - mean
+            out.append(np.einsum("ij,jk,ik->i", d, prec, d))
+        return np.vstack(out).min(axis=0)
+
+
+class MahalanobisBenignOnlyDetector(BaseDetector):
+    """Ablation: Mahalanobis distance to the BENIGN centroid only (Ledoit-Wolf
+    covariance fit on benign traffic). Identical to Prototype-Contrastive minus
+    the known-attack prototypes; isolates whether attack prototypes are what
+    absorb unseen attacks."""
+    name = "Mahalanobis-BenignOnly"
+
+    def __init__(self, seed=42):
+        self.cov = LedoitWolf()
+
+    def fit(self, X_benign, X_known_attacks=None, y_known=None):
+        self.cov.fit(X_benign)
+        self.mean_ = X_benign.mean(axis=0)
+        return self
+
+    def score(self, X):
+        d = X - self.mean_
+        return np.einsum("ij,jk,ik->i", d, self.cov.precision_, d)
+
+
+def make_detector(name, seed=42):
+    return ALL_DETECTORS[name](seed=seed)
+
+
 ALL_DETECTORS = {
     "IsolationForest": IsolationForestDetector,
     "OneClassSVM": OneClassSVMDetector,
     "PCA-Reconstruction": PCAReconstructionDetector,
     "MLP-Autoencoder": MLPAutoencoderDetector,
     "Prototype-Contrastive": PrototypeContrastiveDetector,
+    "Prototype-PerClassCov": PrototypePerClassCovDetector,
+    "Mahalanobis-BenignOnly": MahalanobisBenignOnlyDetector,
 }

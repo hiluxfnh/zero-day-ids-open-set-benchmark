@@ -1,51 +1,36 @@
-"""
-evaluate.py
-Metrics for the leave-category-out open-set / zero-day evaluation.
+"""Metrics for the leave-category-out open-set / zero-day evaluation.
 
-For a given held-out ("zero-day") category:
-  - known-attack test set   = benign + attack categories seen at train time
-  - unknown-attack test set = the held-out category only
-
-We report:
-  AUROC_known    : benign vs. known-attack separability (sanity check --
-                   should stay high; a method that regresses here isn't a
-                   viable IDS regardless of open-set performance)
-  AUROC_unknown  : benign vs. UNKNOWN-attack separability -- the core
-                   zero-day detection metric
-  UDR (Unknown Detection Rate) : recall on the unknown category at the
-                   operating threshold calibrated to 5% FPR on benign
-                   (a fixed, deployable operating point, not an
-                   idealized area-under-curve number)
-  FPR_at_UDR     : the actual false-positive rate on benign at that
-                   threshold (sanity companion to UDR)
+AUROC_known / AUROC_unknown : benign vs known attacks / benign vs the held-out
+    ("zero-day") category.
+AUPR_unknown : average precision, held-out category as positive class.
+UDR@x%FPR : recall on the held-out category at the threshold calibrated so that
+    x% of benign test traffic is flagged (x = 1, 5, 10).
 """
 from __future__ import annotations
 import numpy as np
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import roc_auc_score, average_precision_score
+
+FPR_LEVELS = (0.01, 0.05, 0.10)
 
 
-def threshold_at_fpr(benign_scores: np.ndarray, target_fpr: float = 0.05) -> float:
-    """Return the score threshold such that target_fpr fraction of benign
-    samples score at or above it (i.e. would be flagged)."""
+def threshold_at_fpr(benign_scores, target_fpr=0.05):
     return np.quantile(benign_scores, 1 - target_fpr)
 
 
-def evaluate_split(scores_benign, scores_known_attack, scores_unknown_attack, target_fpr=0.05):
-    y_known = np.concatenate([np.zeros(len(scores_benign)), np.ones(len(scores_known_attack))])
-    s_known = np.concatenate([scores_benign, scores_known_attack])
-    auroc_known = roc_auc_score(y_known, s_known) if len(scores_known_attack) else float("nan")
-
-    y_unknown = np.concatenate([np.zeros(len(scores_benign)), np.ones(len(scores_unknown_attack))])
-    s_unknown = np.concatenate([scores_benign, scores_unknown_attack])
-    auroc_unknown = roc_auc_score(y_unknown, s_unknown) if len(scores_unknown_attack) else float("nan")
-
-    thresh = threshold_at_fpr(scores_benign, target_fpr)
-    fpr_at_thresh = float(np.mean(scores_benign >= thresh))
-    udr = float(np.mean(scores_unknown_attack >= thresh)) if len(scores_unknown_attack) else float("nan")
-
-    return {
+def evaluate_split(scores_benign, scores_known_attack, scores_unknown_attack, fpr_levels=FPR_LEVELS):
+    y_k = np.concatenate([np.zeros(len(scores_benign)), np.ones(len(scores_known_attack))])
+    s_k = np.concatenate([scores_benign, scores_known_attack])
+    auroc_known = roc_auc_score(y_k, s_k) if len(scores_known_attack) else float("nan")
+    y_u = np.concatenate([np.zeros(len(scores_benign)), np.ones(len(scores_unknown_attack))])
+    s_u = np.concatenate([scores_benign, scores_unknown_attack])
+    out = {
         "auroc_known": auroc_known,
-        "auroc_unknown": auroc_unknown,
-        "udr_at_5pct_fpr": udr,
-        "actual_fpr_at_threshold": fpr_at_thresh,
+        "auroc_unknown": roc_auc_score(y_u, s_u) if len(scores_unknown_attack) else float("nan"),
+        "aupr_unknown": average_precision_score(y_u, s_u) if len(scores_unknown_attack) else float("nan"),
     }
+    for f in fpr_levels:
+        t = threshold_at_fpr(scores_benign, f)
+        pct = int(round(f * 100))
+        out[f"udr_at_{pct}pct_fpr"] = float(np.mean(scores_unknown_attack >= t))
+        out[f"actual_fpr_at_{pct}pct"] = float(np.mean(scores_benign >= t))
+    return out
