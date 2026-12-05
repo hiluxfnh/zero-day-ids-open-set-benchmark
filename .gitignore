@@ -4,3 +4,6 @@ data/*
 !data/README.md
 *.zip
 *.npy
+*.docx
+*.pdf
+paper/
